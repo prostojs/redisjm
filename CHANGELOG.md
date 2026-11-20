@@ -1,3 +1,12 @@
+## [0.5.2](https://github.com/prostojs/redisjm/compare/v0.5.1...v0.5.2) (2026-11-20)
+
+
+### Features
+
+* preflightEnqueue and toEnqueueError exports, the pre-Redis half of enqueue ([5655793](https://github.com/prostojs/redisjm/commit/5655793e0d7ab6d4b8f050df0c495770ecb0213e))
+
+
+
 ## [0.5.1](https://github.com/prostojs/redisjm/compare/v0.5.0...v0.5.1) (2026-10-19)
 
 
