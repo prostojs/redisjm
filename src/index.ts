@@ -3,10 +3,12 @@ export { Job } from './job'
 export { classifyRedisError, JobAbortedError, JobTimeoutError, RedisJMEnqueueError } from './errors'
 export type { EnqueueErrorReason, RedisErrorReason } from './errors'
 export { createMaintenanceJob, MAINTENANCE_JOB_NAME, MAINTENANCE_LANE } from './maintenance'
+export { preflightEnqueue, toEnqueueError } from './preflight'
 export type {
   EnqueueFailedEventPayload,
   EnqueueManyResult,
   EnqueueOptions,
+  EnqueueRefusal,
   EnqueueResult,
   EveryOptions,
   FleetInstance,

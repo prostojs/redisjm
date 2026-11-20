@@ -38,6 +38,15 @@ export function getStartPhasePayload(err: unknown): JobEventPayload<any> | undef
 }
 
 /**
+ * The manager `job.enqueue()` / `queue()` / … use when none is passed: the job's default manager (its
+ * constructor's `manager` — `createJob` passes it — or `setDefaultManager`), else `undefined`. Internal
+ * helper shared with `preflightEnqueue`.
+ */
+export function getBoundManager(job: Job<any, any>): RedisJM | undefined {
+  return job['defaultManager']
+}
+
+/**
  * Represents a named job with a function and event hooks.
  *
  * @typeParam TInputs - Type for job inputs (must be JSON-serializable)
@@ -327,7 +336,9 @@ export class Job<TInputs = unknown, TAttrs extends { [K in keyof TAttrs]: JobAtt
    * @param inputs - The job inputs to store and pass at execution time
    * @param manager - Optional RedisJM instance (overrides the default)
    * @param options - `delay`, `first` (priority insert)
-   * @returns `{ status: 'queued' | 'deduped' | 'busy' | 'full', jobId }`; Redis failures throw `RedisJMEnqueueError`
+   * @returns `{ status: 'queued' | 'deduped' | 'busy' | 'full', jobId, limitedBy? }`; Redis failures and the
+   *   pre-Redis refusals (`'run-id-too-large'`, `'inputs-unserializable'`, `'inputs-too-large'`, `'invalid'`)
+   *   throw `RedisJMEnqueueError`
    *
    * @example
    * ```ts
@@ -364,8 +375,9 @@ export class Job<TInputs = unknown, TAttrs extends { [K in keyof TAttrs]: JobAtt
    * @param inputs - The job inputs to store and pass at execution time
    * @param manager - Optional RedisJM instance (overrides the default)
    * @param options - Optional queue options (e.g. `delay` to stage the run on the delayed set)
-   * @returns `true` if queued; `false` if not queued (deduped by a held lock, or a full lane) — use
-   *   {@link enqueue} to tell those apart. Redis failures throw `RedisJMEnqueueError`.
+   * @returns `true` if queued; `false` if not queued (deduped by a held lock, busy — `maxInFlight` or a
+   *   resource cap — or a full lane) — use {@link enqueue} to tell those apart. Redis failures throw
+   *   `RedisJMEnqueueError`.
    *
    * @example
    * ```ts
@@ -386,7 +398,7 @@ export class Job<TInputs = unknown, TAttrs extends { [K in keyof TAttrs]: JobAtt
    * @param inputs - The job inputs to store and pass at execution time
    * @param manager - Optional RedisJM instance (overrides the default)
    * @param options - Optional queue options; a priority insert cannot be delayed (`delay > 0` throws)
-   * @returns `true` if queued; `false` if not queued (deduped or full — see {@link enqueue}).
+   * @returns `true` if queued; `false` if not queued (deduped, busy or full — see {@link enqueue}).
    *   Redis failures throw `RedisJMEnqueueError`.
    *
    * @example
@@ -404,7 +416,7 @@ export class Job<TInputs = unknown, TAttrs extends { [K in keyof TAttrs]: JobAtt
    * an error, not a silent no-op).
    */
   private resolveManager(manager?: RedisJM): RedisJM {
-    const mgr = manager ?? this.defaultManager
+    const mgr = manager ?? getBoundManager(this)
     if (!mgr) {
       throw new Error('No RedisJM instance provided and no default manager set')
     }

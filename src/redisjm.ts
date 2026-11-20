@@ -2,9 +2,19 @@ import { randomUUID } from 'node:crypto'
 import { Hookable } from 'hookable'
 import type Redis from 'ioredis'
 import { classifyRedisError, JobTimeoutError, RedisJMEnqueueError } from './errors'
-import type { EnqueueErrorReason, RedisErrorReason } from './errors'
+import type { RedisErrorReason } from './errors'
 import { getStartPhasePayload, Job } from './job'
 import { createMaintenanceJob, MAINTENANCE_JOB_NAME, MAINTENANCE_LANE } from './maintenance'
+import {
+  assertResourceName,
+  isResourceName,
+  resolveDeclaredResources,
+  resolveEnqueueLimits,
+  runPreflight,
+  toEnqueueError,
+  validateLane,
+} from './preflight'
+import type { EnqueueLimits, ResourceCache } from './preflight'
 import {
   DELETE_IF_UNCHANGED_SCRIPT,
   ENQUEUE_SCRIPT,
@@ -57,7 +67,8 @@ import type {
   StopOptions,
 } from './types'
 
-const DEFAULT_OPTIONS: Omit<ResolvedRedisJMOptions, 'maintenanceInterval'> = {
+/** Option defaults (the enqueue limits' are in `resolveEnqueueLimits`). */
+const DEFAULT_OPTIONS: Omit<ResolvedRedisJMOptions, 'maintenanceInterval' | keyof EnqueueLimits> = {
   heartbeatInterval: 5000,
   roundsToStale: 2,
   // Observe outcomes out of the box: terminal records linger 60s so `get()`/`list()` can read a
@@ -74,9 +85,6 @@ const DEFAULT_OPTIONS: Omit<ResolvedRedisJMOptions, 'maintenanceInterval'> = {
   maxRunMs: 0,
   laneConcurrency: {},
   laneCaps: {},
-  maxInputsBytes: 0,
-  maxRunIdBytes: 1024,
-  resourceCaps: {},
   maxRecordsPerPass: 1000,
   memoryWarnRatio: 0.8,
 }
@@ -110,12 +118,6 @@ const JOB_LOCK_PRUNE_SAMPLE = 200
 
 /** Max resources whose sets one maintenance pass prunes (all in one script call). */
 const RESOURCE_PRUNE_BATCH = 100
-
-/** Lane and resource names: no `#` / `:` / empty (they become key infixes). */
-const NAME_RE = /^[A-Za-z0-9_-]+$/
-
-/** `EnqueueResult.limitedBy` of a job's own `maxInFlight` — so it is not a valid resource name. */
-const JOB_LIMIT = 'job'
 
 /**
  * How long one sighting of a pre-0.2 instance (see `noteLegacyInstance`) keeps maintenance's legacy
@@ -203,24 +205,6 @@ function normalizeLaneLimits(limits: Record<string, number> | undefined): Record
  */
 const DELETE_BATCH_SIZE = 500
 
-/** Whether `name` is a valid lane name: matches `NAME_RE` (key-safe) and has no reserved `__` prefix. */
-function isLaneName(name: unknown): name is string {
-  return typeof name === 'string' && NAME_RE.test(name) && !name.startsWith('__')
-}
-
-/** Whether `name` is a valid resource name (see `JobMetadata.resources`): a lane name other than `'job'`. */
-function isResourceName(name: unknown): name is string {
-  return isLaneName(name) && name !== JOB_LIMIT
-}
-
-/** Throws a `TypeError` (prefixed with `context`) unless `name` is a valid resource name; returns it. */
-function assertResourceName(name: unknown, context: string): string {
-  if (!isResourceName(name)) {
-    throw new TypeError(`${context}: resource name "${String(name)}" is invalid — it must match ${String(NAME_RE)}, must not start with "__" and must not be "${JOB_LIMIT}"`)
-  }
-  return name
-}
-
 /**
  * The resources a stored record holds (`JobLogRecord.resources`), keeping only well-formed names — a
  * foreign or corrupt record can never make a lock path touch a key outside the resource namespace.
@@ -228,28 +212,6 @@ function assertResourceName(name: unknown, context: string): string {
 function recordResources(record: JobLogRecord | null | undefined): string[] {
   const list = record?.resources
   return Array.isArray(list) ? list.filter(isResourceName) : []
-}
-
-/** Normalizes the `resourceCaps` option, throwing a `TypeError` on a bad name or cap. */
-function normalizeResourceCaps(caps: Record<string, number> | undefined): Record<string, number> {
-  const out: Record<string, number> = {}
-  for (const [name, value] of Object.entries(caps ?? {})) {
-    assertResourceName(name, 'resourceCaps')
-    const cap = nonNegativeInt(value)
-    if (cap === undefined) throw new TypeError(`resourceCaps["${name}"] must be a finite number >= 0, got ${String(value)}`)
-    out[name] = cap
-  }
-  return out
-}
-
-/** An effective size limit: the job's value wins over the manager's; `0` = unlimited. */
-function effectiveLimit(jobValue: number | undefined, managerValue: number): number {
-  return jobValue !== undefined ? positiveOrZero(jobValue) : managerValue
-}
-
-/** Whether `a` and `b` hold the same items in the same order. */
-function sameItems(a: readonly unknown[], b: readonly unknown[]): boolean {
-  return a.length === b.length && a.every((item, i) => item === b[i])
 }
 
 /** Splits `"jobName#runId"` on its FIRST '#'; a separator-less id yields `{ jobName: id, runId: '' }`. */
@@ -388,12 +350,10 @@ export class RedisJM extends Hookable<RedisJMHooks> {
   private readonly registeredJobs = new Set<Job<any, any>>()
   private readonly jobsByName = new Map<string, Job<any, any>>()
   /**
-   * `resolveResources` results per job name, with the declared array they were resolved from and a copy
-   * of its items (the array is the caller's and may be mutated in place; `resourceCaps` is fixed).
-   * Filled lazily on the enqueue path too, so producer-only instances that never call `registerJob` are
-   * covered.
+   * The jobs' resolved resources (see `resolveDeclaredResources`). Filled lazily on the enqueue path too,
+   * so producer-only instances that never call `registerJob` are covered.
    */
-  private readonly resolvedResources = new Map<string, { declared: unknown; snapshot: unknown[]; resources: string[] }>()
+  private readonly resolvedResources: ResourceCache = new Map()
   private readonly jobHookCleanups = new Map<Job<any, any>, () => void>()
 
   private pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -561,9 +521,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       maxRunMs: positiveOrZero(options?.maxRunMs),
       laneConcurrency: normalizeLaneLimits(options?.laneConcurrency),
       laneCaps: normalizeLaneLimits(options?.laneCaps),
-      maxInputsBytes: positiveOrZero(options?.maxInputsBytes),
-      maxRunIdBytes: options?.maxRunIdBytes === undefined ? DEFAULT_OPTIONS.maxRunIdBytes : positiveOrZero(options.maxRunIdBytes),
-      resourceCaps: normalizeResourceCaps(options?.resourceCaps),
+      ...resolveEnqueueLimits(options),
       maxRecordsPerPass: Math.max(1, Math.floor(positiveOrZero(options?.maxRecordsPerPass) || DEFAULT_OPTIONS.maxRecordsPerPass)),
       memoryWarnRatio: options?.memoryWarnRatio === undefined
         ? DEFAULT_OPTIONS.memoryWarnRatio
@@ -1257,9 +1215,11 @@ export class RedisJM extends Hookable<RedisJMHooks> {
    *
    * Every Redis failure throws `RedisJMEnqueueError` (with a classified `reason`, e.g. `'oom'` when
    * Redis is at `maxmemory` — then nothing at all was written) and fires the manager-level
-   * `enqueueFailed` hook; so do inputs over `maxInputsBytes` (`'inputs-too-large'`) and inputs
-   * `JSON.stringify` can't serialize (`'inputs-unserializable'`), both before any Redis call.
-   * Validation errors (bad lane / delay) throw a plain `TypeError`/`Error`.
+   * `enqueueFailed` hook; so do, before any Redis call and in this order: a runId over `maxRunIdBytes`
+   * (`'run-id-too-large'`), inputs `JSON.stringify` can't serialize (`'inputs-unserializable'`), inputs
+   * over `maxInputsBytes` (`'inputs-too-large'`), and inputs the job's `validate` refused (`'invalid'`,
+   * its string in `detail`). Validation errors (bad lane / delay / resources) throw a plain
+   * `TypeError`/`Error`. `preflightEnqueue` runs these pre-Redis checks without Redis.
    *
    * @example
    * ```ts
@@ -1277,12 +1237,14 @@ export class RedisJM extends Hookable<RedisJMHooks> {
    * single `enqueue` (dedupe, `maxInFlight`, lane cap — counted as the batch fills the lane). With
    * `first: true` the batch lands at the head of the lane in its given order.
    *
-   * An entry whose inputs are over `maxInputsBytes` or can't be serialized is reported per entry
-   * (`'inputs-too-large'` with `size` / `limit`, `'inputs-unserializable'` with `error` — see
-   * {@link EnqueueManyResult}) and left out of the script call: the other entries enqueue as usual, and
-   * the rejected one takes no cap / `maxInFlight` slot and doesn't dedupe a later copy of its runId.
-   * Like `'busy'` / `'full'`, these are results: `enqueueFailed` doesn't fire for them. When every entry
-   * is rejected, Redis isn't called at all.
+   * An entry a single `enqueue` would refuse before any Redis call is reported per entry instead, checked
+   * in this order: `'run-id-too-large'` (`size` / `limit`), `'inputs-unserializable'` (`error`),
+   * `'inputs-too-large'` (`size` / `limit`), `'invalid'` (`reason`, from the job's `validate`) — see
+   * {@link EnqueueManyResult}. It is left out of the script call: the other entries enqueue as usual, and
+   * the rejected one takes no cap / `maxInFlight` / resource slot and doesn't dedupe a later copy of its
+   * runId. Like `'busy'` / `'full'`, these are results: `enqueueFailed` doesn't fire for them. When every
+   * entry is rejected, Redis isn't called at all. `preflightEnqueue` returns these per-entry refusals
+   * without Redis.
    *
    * All-or-nothing on a Redis failure (e.g. OOM — Redis refuses the whole script): it throws one
    * `RedisJMEnqueueError` (its `jobId` is the first sent entry's) and NOTHING was written. Keep batches to
@@ -1442,8 +1404,8 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       throw new Error(`Job name "${jobName}" must not contain "#"`)
     }
     // Early feedback for a bad lane declaration (enqueue re-validates on the producer path).
-    this.validateLane(job.getLane(), jobName)
-    this.resolveResources(job.getMetadata())
+    validateLane(job.getLane(), jobName)
+    resolveDeclaredResources(job.getMetadata(), this.options.resourceCaps, this.resolvedResources)
     checkAbortGraceMs(job.getAbortGraceMs(), `job "${jobName}" (JobMetadata)`)
     if (this.jobsByName.has(jobName)) {
       throw new Error(`Job with name "${jobName}" is already registered`)
@@ -3287,12 +3249,12 @@ export class RedisJM extends Hookable<RedisJMHooks> {
 
   /**
    * The single enqueue implementation behind `enqueue` / `enqueueMany` / `queue` / `queueFirst`:
-   * validation and the inputs serialize/size guard in JS (a rejected entry throws, or with `perEntry` —
-   * `enqueueMany` — is reported and left out), then ONE `ENQUEUE_SCRIPT` call for the remaining entries (dedupe
-   * via the run lock, `maxInFlight` → `'busy'`, lane cap → `'full'`, record + queue/delayed entry +
-   * bookkeeping sets). The script is atomic and, under maxmemory, refused before any write — so a failed
-   * enqueue leaves nothing behind and there is nothing to roll back. A Redis failure throws
-   * `RedisJMEnqueueError` for the whole call.
+   * `runPreflight` (what the exported `preflightEnqueue` runs) does every check before Redis — a refused
+   * entry throws, or with `perEntry` (`enqueueMany`) is reported and left out — then ONE `ENQUEUE_SCRIPT`
+   * call for the remaining entries (dedupe via the run lock, `maxInFlight` → `'busy'`, lane cap →
+   * `'full'`, record + queue/delayed entry + bookkeeping sets). The script is atomic and, under
+   * maxmemory, refused before any write — so a failed enqueue leaves nothing behind and there is nothing
+   * to roll back. A Redis failure throws `RedisJMEnqueueError` for the whole call.
    */
   private async enqueueRun<TInputs>(
     job: Job<TInputs, any>,
@@ -3301,85 +3263,33 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     options?: QueueOptions,
     perEntry = false,
   ): Promise<EnqueueManyResult[]> {
-    // Authoritative lane validation: the producer path never goes through registerJob, so validate
-    // here (before any Redis write) as well as at registration.
-    this.validateLane(job.getLane(), job.getName())
-
     const delay = options?.delay
-    if (delay !== undefined) {
-      if (!Number.isFinite(delay) || delay < 0) {
-        throw new TypeError(`queue(options.delay): delay must be a finite number >= 0, got ${String(delay)}`)
-      }
-      // A priority insert stages the run at the FRONT of the live queue; there is no "front" of a
-      // time-ordered delayed set, so combining the two is contradictory — reject it.
-      if (delay > 0 && pushCmd === 'lpush') {
-        throw new TypeError('queueFirst() / enqueue({ first: true }) cannot be combined with a delay — a priority insert cannot be delayed')
-      }
-    }
-    if (entries.length === 0) return []
-
-    const meta = job.getMetadata()
-    const { jobName, lane } = meta
-    // Before any entry is judged: an undeclared resource is a configuration error, not a per-entry result.
-    const resources = this.resolveResources(meta)
-    const isDelayed = delay !== undefined && delay > 0
     const now = Date.now()
-    const maxInputsBytes = effectiveLimit(meta.maxInputsBytes, this.options.maxInputsBytes)
-    const maxRunIdBytes = effectiveLimit(meta.maxRunIdBytes, this.options.maxRunIdBytes)
-    // Built once per entry (`getJobId` is the single source of the stored jobId; a numeric runId from a JS
-    // caller becomes its string form there) — the runId size is measured from it.
-    const jobIds = entries.map(({ runId }) => job.getJobId(runId))
-    const jobIdPrefixBytes = Buffer.byteLength(jobName, 'utf8') + 1
+    const checked = runPreflight(job, entries, delay, pushCmd === 'lpush', this.options, this.resolvedResources)
+    if (!checked) return []
+    const { meta, resources, jobIds, refusals, inputsJson } = checked
+    const { jobName, lane } = meta
+    const isDelayed = delay !== undefined && delay > 0
     const args: Array<string | number> = []
-    // `results[i]` is set here for an entry rejected in JS (per-entry mode only); `sent` holds the indexes
-    // of the entries passed to the script, in entry order — the script's statuses map back through it.
-    const results: EnqueueManyResult[] = new Array(entries.length)
+    // `refusals` doubles as the result array: refused slots are final, the others are filled from the script's
+    // statuses through `sent` (the indexes of the entries passed to the script, in entry order).
+    const results = refusals as EnqueueManyResult[]
     const sent: number[] = []
-    // A refused entry: a single enqueue throws (`enqueueFailed` fires); `enqueueMany` records the result.
-    const refuse = async (i: number, result: Exclude<EnqueueManyResult, EnqueueResult>, cause: Error, detail?: string): Promise<void> => {
-      if (!perEntry) throw await this.enqueueFailure(jobName, entries[i].runId, jobIds[i], cause, result.status, detail)
-      results[i] = result
-    }
-    // Refuses entry `i` when `size` exceeds `limit`; resolves whether it did.
-    const tooLarge = async (
-      i: number, status: 'run-id-too-large' | 'inputs-too-large', what: string, size: number, limit: number,
-    ): Promise<boolean> => {
-      if (size <= limit) return false
-      await refuse(i, { status, jobId: jobIds[i], size, limit }, new Error(`${what} ${size} bytes, limit is ${limit}`))
-      return true
-    }
     for (let i = 0; i < entries.length; i++) {
-      const { runId, inputs } = entries[i]
+      const refusal = refusals[i]
+      // A refused entry: a single enqueue throws (`enqueueFailed` fires); `enqueueMany` keeps the result and
+      // leaves the entry out of the script call — so it takes no cap / maxInFlight / resource slot and plays
+      // no part in in-batch dedupe.
+      if (refusal) {
+        if (!perEntry) throw await this.enqueueFailure(jobName, entries[i].runId, toEnqueueError(refusal))
+        continue
+      }
       const jobId = jobIds[i]
-      // Every entry check runs BEFORE any Redis traffic (one oversized payload must not be what fills
-      // Redis). A single enqueue throws; `enqueueMany` reports the entry and leaves it out of the script
-      // call — so it takes no cap / maxInFlight / resource slot and plays no part in in-batch dedupe.
-      // The runId first, before serializing: it is stored ~6 times per live run, so its own bound. A UTF-16
-      // code unit is at most 3 UTF-8 bytes, so a runId short enough can't exceed it — no need to measure.
-      if (maxRunIdBytes > 0 && (jobId.length - jobName.length - 1) * 3 > maxRunIdBytes
-        && await tooLarge(i, 'run-id-too-large', 'runId is', Buffer.byteLength(jobId, 'utf8') - jobIdPrefixBytes, maxRunIdBytes)) continue
-      let inputsJson: string | undefined
-      try {
-        inputsJson = JSON.stringify(inputs) as string | undefined
-      } catch (err) {
-        const error = toError(err)
-        await refuse(i, { status: 'inputs-unserializable', jobId, error }, error)
-        continue
-      }
-      if (maxInputsBytes > 0
-        && await tooLarge(i, 'inputs-too-large', 'serialized inputs are', Buffer.byteLength(inputsJson ?? '', 'utf8'), maxInputsBytes)) continue
-      // The job's own payload contract, after the built-in checks: only a non-empty string refuses. A
-      // throwing validator propagates as is (a programmer error): nothing of this call has been written yet.
-      const invalid = meta.validate?.({ runId, inputs })
-      if (typeof invalid === 'string' && invalid !== '') {
-        await refuse(i, { status: 'invalid', jobId, reason: invalid }, new Error(`rejected by validate: ${invalid}`), invalid)
-        continue
-      }
       sent.push(i)
       const record: Omit<JobLogRecord, 'inputs'> = {
         jobId,
         jobName,
-        runId,
+        runId: entries[i].runId,
         targetGroup: this.targetGroup,
         // `undefined` for the default lane; JSON.stringify omits it, so a default-lane record carries
         // no `lane` key (as in 0.0.3).
@@ -3391,7 +3301,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       if (resources.length) record.resources = resources
       if (isDelayed) record.readyAt = now + delay!
       else record.enqueuedAt = now
-      args.push(jobId, serializeRecord(record, inputsJson), record.readyAt ?? 0)
+      args.push(jobId, serializeRecord(record, inputsJson[i]), record.readyAt ?? 0)
     }
     // Every entry was rejected in JS: nothing to send.
     if (sent.length === 0) return results
@@ -3419,7 +3329,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       statuses = await runScript(this.redis, ENQUEUE_SCRIPT, keys, [...header, ...args])
     } catch (err) {
       // One script call: nothing was written (OOM refuses it up front). Report it per the first entry sent.
-      throw await this.enqueueFailure(jobName, entries[sent[0]].runId, jobIds[sent[0]], err)
+      throw await this.enqueueFailure(jobName, entries[sent[0]].runId, new RedisJMEnqueueError(classifyRedisError(err), jobIds[sent[0]], err))
     }
     const list = Array.isArray(statuses) ? statuses : []
     sent.forEach((i, k) => {
@@ -3436,30 +3346,6 @@ export class RedisJM extends Hookable<RedisJMHooks> {
   }
 
   /**
-   * A job's declared resources (`JobMetadata.resources`), deduped in declaration order. Throws on a bad
-   * name or a resource without a cap in `resourceCaps` — a typo there would otherwise leave the cap
-   * silently unenforced.
-   */
-  private resolveResources(meta: JobMetadata): string[] {
-    const declared = meta.resources
-    if (declared === undefined) return []
-    // A hit needs the same array holding the same names (it may have been mutated in place since).
-    const cached = this.resolvedResources.get(meta.jobName)
-    if (cached && cached.declared === declared && sameItems(cached.snapshot, declared)) return cached.resources
-    if (!Array.isArray(declared)) throw new TypeError(`job "${meta.jobName}": resources must be an array of names`)
-    const out: string[] = []
-    for (const name of declared) {
-      assertResourceName(name, 'resource')
-      if (!(name in this.options.resourceCaps)) {
-        throw new Error(`job "${meta.jobName}" declares resource "${name}" but this manager's resourceCaps has no cap for it`)
-      }
-      if (!out.includes(name)) out.push(name)
-    }
-    this.resolvedResources.set(meta.jobName, { declared, snapshot: [...declared], resources: out })
-    return out
-  }
-
-  /**
    * Effective enqueue cap of a job's lane: the smaller of `JobMetadata.maxQueued` and
    * `laneCaps[lane]` when either is defined, else `undefined` (no cap, no LLEN round trip).
    */
@@ -3470,21 +3356,12 @@ export class RedisJM extends Hookable<RedisJMHooks> {
   }
 
   /**
-   * Builds the `RedisJMEnqueueError` for a failed enqueue write, counts OOM refusals, and notifies the
-   * `enqueueFailed` observers (isolated — an observer can't mask the error). Returns the error for the
-   * caller to throw.
+   * For a failed enqueue's `RedisJMEnqueueError`: counts OOM refusals and notifies the `enqueueFailed`
+   * observers (isolated — an observer can't mask the error). Returns the error for the caller to throw.
    */
-  private async enqueueFailure(
-    jobName: string,
-    runId: string,
-    jobId: string,
-    err: unknown,
-    forcedReason?: EnqueueErrorReason,
-    detail?: string,
-  ): Promise<RedisJMEnqueueError> {
-    const reason = forcedReason ?? classifyRedisError(err)
+  private async enqueueFailure(jobName: string, runId: string, error: RedisJMEnqueueError): Promise<RedisJMEnqueueError> {
+    const { jobId, reason } = error
     if (reason === 'oom') this.oomRefusals++
-    const error = new RedisJMEnqueueError(reason, jobId, err, detail)
     await this.emit('enqueueFailed', { jobId, jobName, runId, reason, error })
     return error
   }
@@ -3659,20 +3536,6 @@ export class RedisJM extends Hookable<RedisJMHooks> {
    */
   private laneLabel(lane?: string): string {
     return lane === undefined || lane === 'default' ? 'default' : lane
-  }
-
-  /**
-   * Validates a lane name on the write paths. The default lane (`undefined`) and the internal
-   * maintenance job are exempt (the latter owns the reserved `__maintenance` lane, assigned in a
-   * later step); every other lane must match `^[A-Za-z0-9_-]+$` (no `#`, `:`, empty) and must not
-   * start with `__` (reserved).
-   */
-  private validateLane(lane: string | undefined, jobName: string): void {
-    if (lane === undefined) return
-    if (jobName === MAINTENANCE_JOB_NAME) return
-    if (!isLaneName(lane)) {
-      throw new Error(`Lane "${lane}" is invalid — lane names must match ${String(NAME_RE)} and must not start with "__" (reserved)`)
-    }
   }
 
   private getLocksKey(): string {

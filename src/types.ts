@@ -108,7 +108,8 @@ export interface JobMetadata {
   /**
    * Synchronous payload check run by every producer of this job before anything is written. A non-empty
    * string refuses the entry with reason / status `'invalid'`; anything else accepts it. A throwing
-   * validator propagates and nothing of the call is written. See the README's "Payload contract".
+   * validator propagates and nothing of the call is written. Keep it pure: `preflightEnqueue` runs it too,
+   * so a preflight followed by a real enqueue calls it twice. See the README's "Payload contract".
    */
   validate?(entry: { runId: string; inputs: any }): string | undefined
 }
@@ -175,6 +176,12 @@ export type EnqueueManyResult =
   | { status: 'inputs-too-large'; jobId: string; size: number; limit: number }
   | { status: 'inputs-unserializable'; jobId: string; error: Error }
   | { status: 'invalid'; jobId: string; reason: string }
+
+/**
+ * An entry `enqueueMany` reports, or a single enqueue throws for, before any Redis traffic — what
+ * `preflightEnqueue` returns for a refused entry (`toEnqueueError` turns it into the thrown error).
+ */
+export type EnqueueRefusal = Exclude<EnqueueManyResult, EnqueueResult>
 
 /** Optional configuration for `RedisJM`. All fields have defaults. */
 export interface RedisJMOptions {

@@ -194,7 +194,7 @@ Options:
 | `'busy'` | The job already has `>= maxInFlight` runs holding a lock (`limitedBy: 'job'`), or one of its `resources` is at its cap (`limitedBy: '<resource>'`). Nothing was written. | Skip this trigger, or try again later. See [Backpressure](#backpressure) and [Resources](#resources). |
 | `'full'` | The lane's queue is at its cap (`maxQueued` / `laneCaps`). Nothing was written. | Shed load upstream (e.g. respond 429/503) and retry later with backoff. |
 
-Redis failures are **not** a status: they throw [`RedisJMEnqueueError`](#redisjmenqueueerror) (and fire the manager-level `enqueueFailed` hook). So do, before any Redis traffic and in this order: a runId over `maxRunIdBytes` (`'run-id-too-large'`), inputs `JSON.stringify` can't serialize — a BigInt, a circular reference (`'inputs-unserializable'`), inputs over `maxInputsBytes` (`'inputs-too-large'`), and inputs the job's [`validate`](#payload-contract-validate) refused (`'invalid'`, the validator's string in `err.detail`). Validation errors (bad lane, bad delay, `first` + `delay`) throw a plain `TypeError`/`Error`. See [Failure handling](#failure-handling).
+Redis failures are **not** a status: they throw [`RedisJMEnqueueError`](#redisjmenqueueerror) (and fire the manager-level `enqueueFailed` hook). So do, before any Redis traffic and in this order: a runId over `maxRunIdBytes` (`'run-id-too-large'`), inputs `JSON.stringify` can't serialize — a BigInt, a circular reference (`'inputs-unserializable'`), inputs over `maxInputsBytes` (`'inputs-too-large'`), and inputs the job's [`validate`](#payload-contract-validate) refused (`'invalid'`, the validator's string in `err.detail`). Validation errors (bad lane, bad delay, `first` + `delay`, an invalid or uncapped `resources` entry) throw a plain `TypeError`/`Error`. See [Failure handling](#failure-handling).
 
 ```typescript
 const { status } = await manager.enqueue(job, 'order-123', { orderId: '123' })
@@ -215,7 +215,7 @@ An entry whose inputs a single `enqueue` would reject before any Redis traffic i
 | `'inputs-too-large'` | `size`, `limit` | Its serialized inputs are `size` bytes (UTF-8), over `limit` (the effective `maxInputsBytes`). |
 | `'invalid'` | `reason` | The job's `validate` returned `reason`. |
 
-The other entries enqueue as usual. A reported entry takes no lane-cap, `maxInFlight` or resource slot and doesn't dedupe a later copy of its `runId` in the same batch (that copy can still be `'queued'`); when every entry is reported, Redis isn't called. Like `'busy'` / `'full'`, these are results: `enqueueFailed` doesn't fire for them — count them from the returned array.
+The other entries enqueue as usual. A reported entry takes no lane-cap, `maxInFlight` or resource slot and doesn't dedupe a later copy of its `runId` in the same batch (that copy can still be `'queued'`); when every entry is reported, Redis isn't called. Like `'busy'` / `'full'`, these are results: `enqueueFailed` doesn't fire for them — count them from the returned array. To find these refusals without Redis (in a producer before it commits, or in a test double), use [`preflightEnqueue`](#preflightenqueuejob-entries-options-manager-arrayenqueuerefusal--undefined).
 
 All-or-nothing on a Redis failure: it throws one `RedisJMEnqueueError` (its `jobId` is the first entry sent to Redis) and nothing was written.
 
@@ -671,6 +671,45 @@ try { await redis.set('k', 'v') } catch (err) {
 
 ---
 
+### `preflightEnqueue(job, entries, options?, manager?): Array<EnqueueRefusal | undefined>`
+
+_Since 0.5.2._ Runs the checks `enqueue` / `enqueueMany` / `queue` / `queueFirst` make **before any Redis traffic**, without Redis. Use it to ask "would this be refused?" before you commit a transaction or answer a request, or in a test double of your enqueue seam so that it refuses exactly what the library refuses.
+
+```typescript
+import { preflightEnqueue, toEnqueueError } from '@prostojs/redisjm'
+
+// Producer side: reject a request before anything is written (`job` comes from manager.createJob)
+const refused = preflightEnqueue(job, entries).filter((r) => r !== undefined)
+if (refused.length) throw new BadRequest(refused.map((r) => `${r.jobId}: ${r.status}`).join(', '))
+
+// A test double of a single enqueue: throw what the real call throws
+async function fakeEnqueue(job, runId, inputs, options) {
+  const [refusal] = preflightEnqueue(job, [{ runId, inputs }], options, managerOptions)
+  if (refusal) throw toEnqueueError(refusal)
+  return { status: 'queued', jobId: job.getJobId(runId) }
+}
+```
+
+- **Result:** one slot per entry, in entry order. A slot holds the refusal `enqueueMany` would report for that entry (an `EnqueueRefusal`: one of the four statuses in the [`enqueueMany` table](#enqueuemanytinputsjob-entries-options-promiseenqueuemanyresult), with the same fields), or `undefined` when the entry would be sent to Redis. Entries are checked in the documented order: runId size, then serializability, then inputs size, then `validate`.
+- **Throws** what the enqueue call throws before Redis: a bad lane (`Error`), a bad `delay` or `first` + `delay` (`TypeError`), an invalid or uncapped `resources` entry (`TypeError` / `Error`), or a throwing `validate`. An empty `entries` returns `[]` without checking `resources`, like `enqueueMany`.
+- **`options`** are `enqueue`'s (`delay`, `first`). Pass `first: true` to check a `queueFirst`.
+- **The manager-level limits** (`maxRunIdBytes`, `maxInputsBytes`, `resourceCaps`) come from the first of:
+  1. `manager`: a `RedisJM`, or the options you construct one with (a bad `resourceCaps` entry throws a `TypeError`, as in the constructor);
+  2. the manager `job.enqueue()` would use: the job's default manager, set by `manager.createJob`, the `Job` constructor's `manager` argument, or `job.setDefaultManager`;
+  3. the library defaults: `maxRunIdBytes` 1024, `maxInputsBytes` off, no resource caps.
+
+  The job's own `maxRunIdBytes` / `maxInputsBytes` win over any of these, and `0` disables a limit.
+- **Not covered:** dedupe, `maxInFlight`, resource caps and lane caps. Redis decides these atomically when the run is enqueued, so an `undefined` slot means "would be sent", not "would be queued". The real call can still return `'deduped'`, `'busy'` or `'full'`.
+- **Everything runs twice** when you preflight and then enqueue for real: the job's `validate` is called again, and the inputs are serialized again, so a `toJSON` with side effects runs twice too. Keep both pure (see [Payload contract](#payload-contract-validate)).
+
+**Stability:** in any given version, `preflightEnqueue` *is* the code the enqueue calls run before Redis, not a copy, so its results and throws match theirs by construction. If a later release adds a pre-Redis check, `EnqueueRefusal` gains a new status, and that release is a breaking one (as 0.4 and 0.5 were).
+
+### `toEnqueueError(refusal): RedisJMEnqueueError`
+
+_Since 0.5.2._ Returns the [`RedisJMEnqueueError`](#redisjmenqueueerror) a single `enqueue` / `queue` / `queueFirst` throws for `refusal` (an entry of [`preflightEnqueue`](#preflightenqueuejob-entries-options-manager-arrayenqueuerefusal--undefined)'s result), with the same `reason`, `jobId`, `message`, `cause` and `detail` (the validator's string for `'invalid'`). It doesn't fire `enqueueFailed`: only a manager's own enqueue does. Anything that isn't a refusal (an `EnqueueResult` such as `'busy'`) throws a `TypeError`.
+
+---
+
 ### `createMaintenanceJob(manager): Job<null, never>`
 
 Creates and registers the built-in maintenance job (`MAINTENANCE_JOB_NAME`, on the reserved `MAINTENANCE_LANE` `'__maintenance'`), whose handler calls `manager.runMaintenance()`.
@@ -1023,7 +1062,8 @@ for (const r of results) {
 
 - `validate` runs after the built-in checks (`maxRunIdBytes`, serializability, `maxInputsBytes`) and before any Redis traffic. Return a non-empty string to refuse the entry; anything else (`undefined`, `''`, a non-string) accepts it.
 - A single enqueue throws `RedisJMEnqueueError` with `reason: 'invalid'` and `detail` = the string (`enqueueFailed` fires); `enqueueMany` reports `{ status: 'invalid', reason }` for that entry and enqueues the others. A refused entry takes no slot.
-- Keep it synchronous and cheap — it is on every enqueue path. A validator that **throws** is treated as a bug: the error propagates as is and nothing of that call is written.
+- Keep it synchronous, cheap and pure (no side effects, the same answer for the same entry). It runs on every enqueue path, and twice when you check with `preflightEnqueue` before the real enqueue. A validator that **throws** is treated as a bug: the error propagates as is and nothing of that call is written.
+- To check entries against this contract without Redis (the built-in checks and `validate`), use [`preflightEnqueue`](#preflightenqueuejob-entries-options-manager-arrayenqueuerefusal--undefined).
 - Like `lane` and `maxInFlight`, the **producer's** `Job` metadata is what applies — keep it in sync with the consumer's.
 
 ### Start-failure recovery
