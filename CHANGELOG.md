@@ -1,3 +1,12 @@
+## [0.5.3](https://github.com/prostojs/redisjm/compare/v0.5.2...v0.5.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* refuse delays above the timer limit, promote all due delayed runs without a wait ([b2cba62](https://github.com/prostojs/redisjm/commit/b2cba629bd2e7fe6619886f220c1d98620f5f337))
+
+
+
 ## [0.5.2](https://github.com/prostojs/redisjm/compare/v0.5.1...v0.5.2) (2026-11-20)
 
 
