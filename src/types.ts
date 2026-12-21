@@ -52,7 +52,8 @@ export interface JobMetadata {
    * so `attempts`/`backoff` apply. The concurrency slot is freed immediately even if the handler never
    * settles (a handler that ignores the signal keeps running detached; its late writes are fenced).
    * Overrides `RedisJMOptions.jobTimeout`; `0` disables the manager default for this job. Unset →
-   * the manager default applies.
+   * the manager default applies. At most `2147483647` (about 24.8 days, the limit of a Node timer), else
+   * `registerJob` throws a `TypeError`.
    */
   timeoutMs?: number
   /**
@@ -212,7 +213,7 @@ export interface RedisJMOptions {
   /**
    * Default execution timeout (ms) for every job run by this manager; `0`/unset = no timeout.
    * A job's own `JobMetadata.timeoutMs` wins (including `0`, which opts that job out). See
-   * `JobMetadata.timeoutMs` for the semantics.
+   * `JobMetadata.timeoutMs` for the semantics and the limit.
    */
   jobTimeout?: number
   /**
@@ -459,6 +460,7 @@ export interface JobExecuteOptions {
    * `'timeout'` and `execute()` rejects with a `JobTimeoutError` (after dispatching the `error` hook),
    * without waiting for the handler to settle. The manager passes the resolved value
    * (`JobMetadata.timeoutMs` ?? `RedisJMOptions.jobTimeout`); a direct `job.execute()` honors it as given.
+   * Above `2147483647` it throws a `TypeError`.
    */
   timeoutMs?: number
   /**

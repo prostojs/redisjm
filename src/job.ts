@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { Hookable } from 'hookable'
 import { JobAbortedError, JobTimeoutError } from './errors'
 import type { RedisJM } from './redisjm'
-import { checkAbortGraceMs, positiveOrZero, toError, toTaggable } from './utils'
+import { checkAbortGraceMs, checkTimerMs, positiveOrZero, toError, toTaggable } from './utils'
 import type {
   EnqueueOptions,
   EnqueueManyResult,
@@ -107,8 +107,8 @@ export class Job<TInputs = unknown, TAttrs extends { [K in keyof TAttrs]: JobAtt
   async execute(inputs: TInputs, options?: JobExecuteOptions): Promise<void> {
     const targetGroup = options?.targetGroup ?? this.defaultManager?.getTargetGroup() ?? ''
     const runId = options?.runId ?? (typeof inputs === 'string' ? inputs : JSON.stringify(inputs))
-    const heartbeatInterval = options?.heartbeatInterval
-    const timeoutMs = options?.timeoutMs
+    const heartbeatInterval = checkTimerMs(options?.heartbeatInterval, 'execute(options): heartbeatInterval')
+    const timeoutMs = checkTimerMs(options?.timeoutMs, 'execute(options): timeoutMs')
     const abortGraceMs = checkAbortGraceMs(options?.abortGraceMs, 'execute(options)')
     const attempt = options?.attempt ?? 1
     if (!Number.isInteger(attempt) || attempt < 1) {

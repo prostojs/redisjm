@@ -148,6 +148,31 @@ describe.skipIf(!REDIS_URL)('review regressions (shared Redis)', () => {
     expect(await h.redis.zcard(`redisjm:${group}:claiming`)).toBe(0)
   })
 
+  it('delayed runs that fall due together are all executed within about a second, on three instances', async () => {
+    const group = newGroup()
+    const total = 200
+    const done = new Map<number, number>()
+    const managers = Array.from({ length: 3 }, () => {
+      const m = newManager({ maintenanceInterval: 0, concurrency: 20 }, group, newClient())
+      m.createJob({ jobName: 'wave' }, async (n: number) => { done.set(n, Date.now()) })
+      return m
+    })
+    const delay = 500
+    const job = new Job<number>({ jobName: 'wave' }, async () => {})
+    await managers[0].enqueueMany(job, Array.from({ length: total }, (_, n) => ({ runId: `r${n}`, inputs: n })), { delay })
+    const due = Date.now() + delay
+    for (const m of managers) m.start(100)
+    await until(() => done.size === total, 10_000)
+    expect(Math.max(...done.values()) - due).toBeLessThan(3000)
+  })
+
+  it('inFlight() reads the records of a big lock set in chunks', async () => {
+    const m = newManager({ maintenanceInterval: 0 })
+    const job = m.createJob({ jobName: 'crowd' }, async () => {})
+    await m.enqueueMany(job, Array.from({ length: 1200 }, (_, n) => ({ runId: `r${n}`, inputs: null })))
+    expect(await m.inFlight('crowd')).toEqual({ total: 1200, queued: 1200, delayed: 0, running: 0 })
+  })
+
   it('mixed deploy: a run a 0.1.x consumer popped and died on before claiming is reclaimed, not locked forever', async () => {
     const group = newGroup()
     const m = newManager({ maintenanceInterval: 0, heartbeatInterval: 20, roundsToStale: 1 }, group)

@@ -29,7 +29,7 @@ import {
   sha1Hex,
   TRANSITION_SCRIPT,
 } from './scripts'
-import { checkAbortGraceMs, nonNegativeInt, positiveOrZero, toError, toTaggable } from './utils'
+import { checkAbortGraceMs, checkTimerMs, nonNegativeInt, positiveOrZero, toError, toTaggable } from './utils'
 import type {
   EnqueueManyResult,
   EnqueueOptions,
@@ -97,6 +97,9 @@ const OLD_LANE_REFRESH_MS = 5000
 
 /** How many entries from the head of an OLD lane the pop script inspects for an allow-listed job. */
 const OLD_LANE_SCAN_LIMIT = 100
+
+/** Due delayed runs one promotion sweep moves (see `promoteDueDelayed`). */
+const PROMOTION_BATCH = 8
 
 /** Max length of `instanceLabel`. */
 const MAX_INSTANCE_LABEL = 200
@@ -492,8 +495,9 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     }
     this.redis = redis
     this.targetGroup = targetGroup
-    const heartbeatInterval = options?.heartbeatInterval ?? DEFAULT_OPTIONS.heartbeatInterval
+    const heartbeatInterval = checkTimerMs(options?.heartbeatInterval ?? DEFAULT_OPTIONS.heartbeatInterval, 'RedisJMOptions: heartbeatInterval')
     const roundsToStale = options?.roundsToStale ?? DEFAULT_OPTIONS.roundsToStale
+    const maintenanceInterval = checkTimerMs(options?.maintenanceInterval ?? heartbeatInterval * roundsToStale, 'RedisJMOptions: maintenanceInterval')
     const concurrency = options?.concurrency ?? DEFAULT_OPTIONS.concurrency
     const abortGraceMs = checkAbortGraceMs(options?.abortGraceMs, 'RedisJMOptions') ?? DEFAULT_OPTIONS.abortGraceMs
     const instanceLabel = options?.instanceLabel ?? DEFAULT_OPTIONS.instanceLabel
@@ -509,12 +513,12 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       heartbeatInterval,
       roundsToStale,
       keepFinishedInterval: options?.keepFinishedInterval ?? DEFAULT_OPTIONS.keepFinishedInterval,
-      maintenanceInterval: options?.maintenanceInterval ?? heartbeatInterval * roundsToStale,
+      maintenanceInterval,
       unknownJobRequeueLimit: options?.unknownJobRequeueLimit ?? DEFAULT_OPTIONS.unknownJobRequeueLimit,
       laneStrategy: options?.laneStrategy ?? DEFAULT_OPTIONS.laneStrategy,
       lanePriority: options?.lanePriority ?? DEFAULT_OPTIONS.lanePriority,
       concurrency: Math.floor(concurrency),
-      jobTimeout: positiveOrZero(options?.jobTimeout),
+      jobTimeout: positiveOrZero(checkTimerMs(options?.jobTimeout, 'RedisJMOptions: jobTimeout')),
       abortGraceMs,
       presence: options?.presence ?? DEFAULT_OPTIONS.presence,
       instanceLabel,
@@ -689,7 +693,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
 
   /**
    * In-flight runs of one job name, without scanning the log: reads the job's lock set and exactly those
-   * records (one `HMGET`) — O(runs in flight of this job), independent of the log size and of every other
+   * records (`getMany`) — O(runs in flight of this job), independent of the log size and of every other
    * job. Popped-not-yet-claimed runs count as `queued`. See `InFlightCounts` for how `total` relates to
    * the lock-set size `maxInFlight` is enforced against. When only the number is needed, use
    * {@link inFlightCount} (one O(1) `SCARD`).
@@ -738,7 +742,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
 
   /**
    * In-flight runs holding resource `name`, by status and by job: one `SMEMBERS` of the resource set plus
-   * one `HMGET` of those records — O(runs holding it). See `ResourceInFlightCounts`; for the number alone
+   * a `getMany` of those records — O(runs holding it). See `ResourceInFlightCounts`; for the number alone
    * use {@link resourceInFlightCount}.
    *
    * @example
@@ -752,22 +756,23 @@ export class RedisJM extends Hookable<RedisJMHooks> {
 
   /**
    * The in-flight records among the members of semaphore set `setKey` (a job lock set or a resource set):
-   * one `SMEMBERS` + one `HMGET`, counted by status — and, with `byJob`, by job name. Members without a
+   * one `SMEMBERS` + a `getMany`, counted by status — and, with `byJob`, by job name. Members without a
    * live (queued / delayed / running) record are drift and not counted.
    */
   private async countHolders(setKey: string, byJob: boolean): Promise<ResourceInFlightCounts> {
     const ids = await this.redis.smembers(setKey)
     const counts: ResourceInFlightCounts = { total: 0, queued: 0, delayed: 0, running: 0, jobs: {} }
     if (ids.length === 0) return counts
-    const values = await this.redis.hmget(this.getLogKey(), ...ids)
-    values.forEach((json, i) => {
-      const record = this.decodeRecord(json, ids[i])
-      const status = record?.status
+    // through `getMany`: it splits the ids into chunks, a set can hold more than one call takes arguments
+    const records = await this.getMany(ids)
+    records.forEach((record, i) => {
+      if (!record) return
+      const { status } = record
       if (status === 'queued' || status === 'delayed' || status === 'running') {
         counts[status]++
         counts.total++
         if (byJob) {
-          const jobName = record!.jobName ?? splitJobId(ids[i]).jobName
+          const jobName = record.jobName ?? splitJobId(ids[i]).jobName
           counts.jobs[jobName] = (counts.jobs[jobName] ?? 0) + 1
         }
       }
@@ -935,7 +940,8 @@ export class RedisJM extends Hookable<RedisJMHooks> {
    * tick uses the same runId, so the run lock dedupes a tick while the previous run is still
    * queued/delayed/running — across ALL instances running the same `every()`; with `false` each tick
    * enqueues a distinct run. Enqueue failures are logged (and fire `enqueueFailed`), never thrown from
-   * the timer.
+   * the timer. An interval above 2147483647 ms (about 24.8 days, the limit of a Node timer) throws a
+   * `TypeError`.
    *
    * @example
    * ```ts
@@ -946,6 +952,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
       throw new TypeError(`every(intervalMs): interval must be a positive number, got ${intervalMs}`)
     }
+    checkTimerMs(intervalMs, 'every(intervalMs): interval')
     const base = options.runId ?? 'every'
     const skipIfInFlight = options.skipIfInFlight ?? true
     const tick = () => {
@@ -1407,6 +1414,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     validateLane(job.getLane(), jobName)
     resolveDeclaredResources(job.getMetadata(), this.options.resourceCaps, this.resolvedResources)
     checkAbortGraceMs(job.getAbortGraceMs(), `job "${jobName}" (JobMetadata)`)
+    checkTimerMs(job.getTimeoutMs(), `job "${jobName}" (JobMetadata): timeoutMs`)
     if (this.jobsByName.has(jobName)) {
       throw new Error(`Job with name "${jobName}" is already registered`)
     }
@@ -2084,10 +2092,12 @@ export class RedisJM extends Hookable<RedisJMHooks> {
    * it onto its persisted lane. There is no crash window in which a promoted run is on neither
    * structure. A due entry whose record is missing (or garbage) is purged with its lock.
    *
-   * Rate-limited to at most once per 1000 ms via `lastPromotionCheck`: `popAndExecute` calls this on
-   * every pop, and a busy queue re-polls immediately (interval 0), so without the cap each pop would
-   * pay a ZRANGEBYSCORE. A delayed run still becomes poppable within ~1s of its `readyAt`, well inside
-   * the coarse delay/backoff granularity this targets.
+   * One sweep promotes at most {@link PROMOTION_BATCH} runs. While sweeps come back full, every pop
+   * sweeps again and an idle poll loop re-polls at once, so any number of runs that fall due together is
+   * promoted without a wait. Otherwise sweeps are at least 1000 ms apart (`lastPromotionCheck`): every
+   * pop calls this, and a busy queue re-polls immediately (interval 0), so each pop would pay a
+   * ZRANGEBYSCORE. A delayed run becomes poppable within ~1s of its `readyAt`, or at the next poll of a
+   * loop with a longer idle interval.
    */
   private async promoteDueDelayed(): Promise<void> {
     const now = Date.now()
@@ -2095,11 +2105,10 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     this.lastPromotionCheck = now
 
     const delayedKey = this.getDelayedKey()
-    // Bounded batch (8 ids/pass, ~2 round trips each) keeps this step — awaited on the pop hot path —
-    // cheap; anything still due is picked up on the next sweep. Ids are independent, so promote them
-    // concurrently.
+    // A bounded batch (~2 round trips per id) keeps this step — awaited on the pop hot path — cheap. Ids
+    // are independent, so promote them concurrently.
     // With scores: a stray entry is dropped only while its score is still the one read (see below).
-    const due = scorePairs(await this.redis.zrangebyscore(delayedKey, '-inf', now, 'WITHSCORES', 'LIMIT', 0, 8))
+    const due = scorePairs(await this.redis.zrangebyscore(delayedKey, '-inf', now, 'WITHSCORES', 'LIMIT', 0, PROMOTION_BATCH))
     await Promise.all(due.map(async ([jobId, score]) => {
       const { outcome, reason } = await this.updateLog(jobId, (record) => {
         if (record.status !== 'delayed') return 'not-delayed'
@@ -2121,6 +2130,11 @@ export class RedisJM extends Hookable<RedisJMHooks> {
       }
       // else: promoted, or a racing instance promoted it first (precondition failed) — nothing to do.
     }))
+    if (due.length === PROMOTION_BATCH) {
+      // A full batch: more runs may be due. Let the next pop sweep again, and do not idle before it.
+      this.lastPromotionCheck = 0
+      this.wake()
+    }
   }
 
   /**
@@ -2174,6 +2188,7 @@ export class RedisJM extends Hookable<RedisJMHooks> {
     if (!Number.isFinite(interval) || interval <= 0) {
       throw new TypeError(`start(interval): interval must be a positive number, got ${interval}`)
     }
+    checkTimerMs(interval, 'start(interval): interval')
     if (this.polling) return
     this.polling = true
     this.stopped = false

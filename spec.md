@@ -166,9 +166,9 @@ RedisJM Methods:
  - `every(job, intervalMs, { inputs, runId?, immediate?, skipIfInFlight? })` — timer enqueue; returns a cancel fn; cleared by stop(). skipIfInFlight (default) = fixed runId (default 'every') so the lock dedupes across instances; false = `<runId>-<tickMs>`. Failures logged (+ enqueueFailed), never thrown.
  - `stats()` — best-effort snapshot: per-lane queue depths, delayed count, lock count, status histogram (full log scan). Non-transactional; lane visibility scoped to lanes this instance can name.
  - `health({ scan? })` — INFO memory (used/max/ratio/policy), oomRefusals, per-lane LLEN (known lanes), delayed/claiming/locks cardinalities, running (estimate = locks − Σqueues − delayed − claiming, floored at 0; exact with scan), stale (null unless scan), resources (per name in this instance's resourceCaps: `{ inFlight: SCARD, cap }`).
- - `inFlight(jobName)` — SMEMBERS job lock set + one HMGET → `{ total, queued, delayed, running }` (claiming counts as queued). O(runs of that job).
+ - `inFlight(jobName)` — SMEMBERS job lock set + HMGETs of 500 fields in one pipeline → `{ total, queued, delayed, running }` (claiming counts as queued). O(runs of that job).
  - `resourceInFlightCount(name)` — SCARD of the resource set: exactly what its cap is enforced against (drift included). (0.5)
- - `resourceInFlight(name)` — SMEMBERS + one HMGET → `{ total, queued, delayed, running, jobs }` (`jobs` = holders per job name; members without a live record not counted). (0.5)
+ - `resourceInFlight(name)` — SMEMBERS + HMGETs of 500 fields in one pipeline → `{ total, queued, delayed, running, jobs }` (`jobs` = holders per job name; members without a live record not counted). (0.5)
  - `queueSize(lane?)` — LLEN of one lane's queue list (default lane when omitted). Delayed runs not counted.
  - `list()` — returns all log records (JobLogRecord[]). Incremental HSCAN; corrupt/foreign fields skipped.
  - `listPage({ status?, lane?, jobName?, limit?, cursor? })` — HSCAN page (COUNT limit) with filters; keeps scanning until ~limit matches or the end → `{ records, cursor }` ('0' = done).
@@ -192,7 +192,7 @@ Recursive setTimeout: delay=0 after work found, delay=interval when idle. Per po
 1. all `concurrency` slots busy → wait for one run to settle (Promise.race), then re-poll.
 2. poll plan = `__maintenance` lane first, own work lanes (roundRobin rotation or lanePriority order), then old lanes (allow-listed); lanes at their `laneConcurrency` cap are filtered out. Empty plan → wait for a slot.
 3. pops are paused while `popsPausedUntil` (start-failure back-off) is in the future.
-4. promote due delayed runs (≤ 1/sec, ≤ 8 ids), run the pop script, resolve the popped id; dispatch a real run WITHOUT awaiting it, counted per lane; when a capped lane's run settles, `wake()`.
+4. promote due delayed runs (≤ 8 ids; ≤ 1/sec unless the last sweep was full), run the pop script, resolve the popped id; dispatch a real run WITHOUT awaiting it, counted per lane; when a capped lane's run settles, `wake()`.
 
 Old lanes: every OLD_LANE_REFRESH_MS (5s) the instance pipelines SMEMBERS of each registered job's lane set (lane list keys); keys other than its own lanes' become old lanes with an allow-list of its job names found there. A failed refresh keeps the previous plan.
 
@@ -301,7 +301,7 @@ Self-heal (stale recovery): staleness detection can't tell a dead handler from o
 
 - Delayed set `redisjm:{tg}:delayed` (ZSET jobId → ready-at ms), group-wide; record's persisted `lane` routes it on promotion.
 - Enqueue with delay: status="delayed" + readyAt, lock held, ZADD instead of push — inside the enqueue script. Retry: onError stages status="delayed" back on the set, lock HELD through the backoff (dedupe persists).
-- Promotion: `promoteDueDelayed` before each pop, rate-limited to ≤1/sec, ≤8 due ids per sweep (concurrently). Per id ONE transition: precondition ZREM delayed (the atomic claim — a racing instance's promotion is a no-op), status delayed→queued, delete readyAt, enqueuedAt=now, RPUSH onto the record's lane. Missing or garbage record → `orphan` purge (delayed entry, lock, the garbage record) — a no-op if a valid record appeared meanwhile. Record not delayed → remove the stray entry only while its score is still the one read (a retry re-scheduled in between keeps its entry).
+- Promotion: `promoteDueDelayed` before each pop, ≤8 due ids per sweep (concurrently). A full sweep is followed by another on the next pop, and the idle loop re-polls at once; otherwise ≤1 sweep/sec. Per id ONE transition: precondition ZREM delayed (the atomic claim — a racing instance's promotion is a no-op), status delayed→queued, delete readyAt, enqueuedAt=now, RPUSH onto the record's lane. Missing or garbage record → `orphan` purge (delayed entry, lock, the garbage record) — a no-op if a valid record appeared meanwhile. Record not delayed → remove the stray entry only while its score is still the one read (a retry re-scheduled in between keeps its entry).
 
 ### Backpressure
 

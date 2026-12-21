@@ -252,7 +252,7 @@ await manager.queueFirst(job, 'urgent-order', { orderId: '456' })
 
 ##### `every<TInputs>(job, intervalMs, options): () => void`
 
-Enqueues `job` every `intervalMs` from this instance's own timer and returns a function that cancels it. Works with or without `start()`; `stop()` clears every `every()` timer.
+Enqueues `job` every `intervalMs` from this instance's own timer and returns a function that cancels it. Works with or without `start()`; `stop()` clears every `every()` timer. `intervalMs` must be a positive number of at most `2147483647` (about 24.8 days, the limit of a Node timer), else it throws a `TypeError`: for a longer period, tick more often (daily) and decide in the handler, or use a cron.
 
 - `inputs` (required) — inputs for every run.
 - `runId` — base runId (default `'every'`).
@@ -310,7 +310,7 @@ if (h.usedRatio !== null && h.usedRatio > 0.9) alert(h)
 
 ##### `inFlight(jobName): Promise<InFlightCounts>`
 
-In-flight runs of one job name: `{ total, queued, delayed, running }` (popped-not-yet-claimed runs count as `queued`). Reads the job's own lock set plus exactly those records (`SMEMBERS` + one `HMGET`) — O(runs in flight of this job), independent of the log size and of other jobs.
+In-flight runs of one job name: `{ total, queued, delayed, running }` (popped-not-yet-claimed runs count as `queued`). Reads the job's own lock set plus exactly those records (`SMEMBERS`, then `HMGET`s of 500 fields in one pipeline) — O(runs in flight of this job), independent of the log size and of other jobs.
 
 ```typescript
 const { total, running } = await manager.inFlight('send-email')
@@ -334,7 +334,7 @@ Runs holding resource `name` — of every job declaring it, queued (including po
 
 ##### `resourceInFlight(name): Promise<ResourceInFlightCounts>`
 
-`{ total, queued, delayed, running, jobs }` for resource `name`, where `jobs` maps each job name to its holders. `SMEMBERS` + one `HMGET` — O(runs holding it). Like `inFlight()`, `total` can briefly be lower than `resourceInFlightCount()` while the set holds drift maintenance hasn't pruned yet.
+`{ total, queued, delayed, running, jobs }` for resource `name`, where `jobs` maps each job name to its holders. `SMEMBERS`, then `HMGET`s of 500 fields in one pipeline — O(runs holding it). Like `inFlight()`, `total` can briefly be lower than `resourceInFlightCount()` while the set holds drift maintenance hasn't pruned yet.
 
 ```typescript
 const { total, jobs } = await manager.resourceInFlight('inventory-writes') // jobs: { restock: 1, allocate: 1 }
@@ -432,7 +432,7 @@ while (await manager.popAndExecute()) {} // drain-until-empty worker
 
 ##### `start(interval): void`
 
-Starts a polling loop. When a job is popped, the next poll fires immediately; when the queues are empty it waits `interval` ms. Throws `TypeError` if `interval` is not a positive number. With `concurrency > 1` the loop keeps up to `concurrency` runs in flight (see [Concurrency](#concurrency)).
+Starts a polling loop. When a job is popped, the next poll fires immediately; when the queues are empty it waits `interval` ms. Throws `TypeError` if `interval` is not a positive number of at most `2147483647` (about 24.8 days, the limit of a Node timer). With `concurrency > 1` the loop keeps up to `concurrency` runs in flight (see [Concurrency](#concurrency)).
 
 Unless `maintenanceInterval` is `0`, `start()` also runs [maintenance](#maintenance) on its own timer — once immediately, then every `maintenanceInterval` ms — independent of the poll loop and the concurrency slots, and registers the built-in maintenance job so maintenance entries enqueued by **older** instances during a rolling deploy are still consumed. Every `start()` also reads `maxmemory_policy` once from `INFO memory` and logs a warning for an `allkeys-*` or `volatile-*` policy.
 
@@ -831,6 +831,7 @@ manager.hook('timeout', ({ runId, timeoutMs }) => console.warn(`sync ${runId} ti
 
 - On expiry the run's `ctx.signal` aborts with reason `'timeout'` and the attempt fails with a `JobTimeoutError` — an ordinary failure, so `attempts`/`backoff` apply. The manager fires `timeout`, then `retry` or `error` for that attempt.
 - The slot frees **immediately**, even if the handler never settles.
+- The value is at most `2147483647` (about 24.8 days, the limit of a Node timer). A larger one throws a `TypeError` when the manager is created (`jobTimeout`) or the job is registered (`timeoutMs`).
 - **The handler is not killed** — JavaScript can't. An abandoned attempt keeps running detached; its record writes (`setProgress`/`setAttrs`) are fenced out — a rejected write changes nothing and fires no `update` event; if it later settles or rejects that is logged once (never an unhandled rejection). A **retry can overlap the abandoned attempt**, so handlers must observe `ctx.signal` (pass it to `fetch`, DB drivers, …) and be idempotent.
 
 The same settle-and-abandon mechanism can be applied to every *other* abort reason — see [Settling aborted runs](#settling-aborted-runs).
@@ -866,7 +867,7 @@ When an attempt below the budget fails — a handler throw or an [execution time
 
 ### Promotion
 
-Each polling instance moves due delayed entries onto their lane queues before popping, rate-limited to at most once per second and at most 8 ids per sweep. Each promotion is one atomic step (off the delayed set, record `delayed` → `queued`, pushed onto its lane), so two instances can't both promote the same run. A delayed run therefore becomes poppable within ~1s of its ready time — don't rely on sub-second precision. Use `health().delayed` / `stats().delayed` to see how many runs are staged.
+Each polling instance moves due delayed entries onto their lane queues before popping, in sweeps of at most 8 runs. While a sweep comes back full the next one follows at once, so runs that fall due together are promoted without a wait; otherwise an instance sweeps at most once per second. Each promotion is one atomic step (off the delayed set, record `delayed` → `queued`, pushed onto its lane), so two instances can't both promote the same run. A delayed run therefore becomes poppable within ~1s of its ready time (or at the next poll, with a longer idle interval in `start(interval)`) — don't rely on sub-second precision. Use `health().delayed` / `stats().delayed` to see how many runs are staged.
 
 ## Concurrency
 

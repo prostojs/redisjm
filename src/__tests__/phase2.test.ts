@@ -589,6 +589,80 @@ describe('phase 2', () => {
   })
 
   // ---------------------------------------------------------------------------------------------
+  describe('timer limits: a Node timer fires at once above 2^31-1 ms', () => {
+    const MAX = 2 ** 31 - 1
+
+    it('every() refuses a longer interval instead of enqueueing in a loop', async () => {
+      const m = newManager()
+      const job = new Job({ jobName: 'monthly' }, vi.fn())
+      m.every(job, MAX, { inputs: null })()
+      expect(() => m.every(job, MAX + 1, { inputs: null })).toThrow(TypeError)
+      expect(() => m.every(job, 30 * 24 * 3_600_000, { inputs: null })).toThrow(/at most 2147483647 ms/)
+      await m.stop()
+    })
+
+    it.each(['jobTimeout', 'heartbeatInterval', 'maintenanceInterval'])('the manager option %s', (option) => {
+      expect(new RedisJM(redis, 'g', { [option]: MAX, roundsToStale: 1 }).getOptions()).toMatchObject({ [option]: MAX })
+      expect(() => new RedisJM(redis, 'g', { [option]: MAX + 1, roundsToStale: 1 })).toThrow(TypeError)
+    })
+
+    it('the job timeoutMs, at registration and on a direct execute()', async () => {
+      const m = newManager()
+      const fn = vi.fn()
+      expect(() => m.createJob({ jobName: 'ok', timeoutMs: MAX }, fn)).not.toThrow()
+      expect(() => m.createJob({ jobName: 'over', timeoutMs: MAX + 1 }, fn)).toThrow(/job "over".*timeoutMs/)
+      const job = new Job({ jobName: 'direct' }, fn)
+      await expect(job.execute(null, { runId: 'r', timeoutMs: MAX + 1 })).rejects.toThrow(TypeError)
+      expect(fn).not.toHaveBeenCalled()
+      await job.execute(null, { runId: 'r', timeoutMs: MAX })
+      expect(fn).toHaveBeenCalledTimes(1)
+    })
+
+    it('the poll interval of start()', async () => {
+      const m = newManager()
+      expect(() => m.start(MAX + 1)).toThrow(TypeError)
+      m.start(MAX)
+      await m.stop()
+    })
+  })
+
+  // ---------------------------------------------------------------------------------------------
+  describe('promotion of runs that fall due together', () => {
+    const dueRuns = async (job: Job<null>, count: number) => {
+      const producer = newManager()
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Date.now() - 5000)
+      for (let i = 0; i < count; i++) await producer.queue(job, `r${i}`, null, { delay: 1000 })
+      vi.useRealTimers()
+    }
+
+    it('a full sweep is followed by another on the next pop', async () => {
+      const fn = vi.fn()
+      const m = newManager()
+      await dueRuns(m.createJob({ jobName: 'd' }, fn), 50)
+      while (await m.popAndExecute()) { /* drain */ }
+      expect(fn).toHaveBeenCalledTimes(50)
+    })
+
+    it('an idle poll loop does not wait its interval while more runs may be due', async () => {
+      const m = newManager()
+      m.createJob({ jobName: 'mine', lane: 'x' }, vi.fn())
+      await dueRuns(new Job({ jobName: 'd', lane: 'y' }, vi.fn()), 50) // nothing here for `m` to pop
+      m.start(60_000)
+      await vi.waitFor(() => expect(listOf(laneKey('y'))).toHaveLength(50))
+      await m.stop()
+    })
+
+    it('a sweep that is not full is not repeated within a second', async () => {
+      const m = newManager()
+      await dueRuns(m.createJob({ jobName: 'd' }, vi.fn()), 3)
+      vi.mocked(redis.zrangebyscore).mockClear()
+      while (await m.popAndExecute()) { /* drain */ }
+      expect(redis.zrangebyscore).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  // ---------------------------------------------------------------------------------------------
   describe('listPage()', () => {
     it('pages through the log with filters and a cursor', async () => {
       const m = newManager()

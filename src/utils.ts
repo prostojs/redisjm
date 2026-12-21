@@ -29,6 +29,17 @@ export function nonNegativeInt(value: number | undefined): number | undefined {
 const MAX_TIMER_MS = 2_147_483_647
 
 /**
+ * Refuses a delay or interval that a Node timer cannot wait for: a number above 2^31-1 ms (about 24.8 days) throws a
+ * `TypeError` naming `label`. Returns the value.
+ */
+export function checkTimerMs<T extends number | undefined>(value: T, label: string): T {
+  if (value !== undefined && Number.isFinite(value) && value > MAX_TIMER_MS) {
+    throw new TypeError(`${label} must be at most ${MAX_TIMER_MS} ms (about 24.8 days), got ${value}`)
+  }
+  return value
+}
+
+/**
  * Validates an `abortGraceMs` value (`false` / `undefined` = none, else a finite number in `0..2^31-1`) and returns
  * it; anything else throws a `TypeError` naming `label`.
  */
