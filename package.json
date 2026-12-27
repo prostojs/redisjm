@@ -57,7 +57,7 @@
     "rollup": "^4.57.1",
     "rollup-plugin-dts": "^6.3.0",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
     "hookable": "^5.5.3",
